@@ -73,7 +73,23 @@ ICECAST_MOUNT=/stream
 
 # Stream encoding
 RADIO_BITRATE=128k
+
+# Paths
+RADIO_PLAYLIST_PATH=/var/lib/podcast_radio/playlist.m3u
+RADIO_BUILDER_CMD=/var/www/podcast_radio/venv/bin/python /var/www/podcast_radio/builder.py
+
+# Optional audio file looped if the rotation is ever empty (silence if unset)
+RADIO_FALLBACK_FILE=
+
+# Stream metadata (shown in players and Icecast's directory)
+RADIO_STATION_NAME=Podcast Radio
+RADIO_STATION_DESCRIPTION=
+RADIO_STATION_GENRE=Podcast
+RADIO_STATION_URL=
 ```
+
+`.env.example` ships the same list with comments; copy it to `.env` to
+start. Everything has a working default except `ICECAST_SOURCE_PASSWORD`.
 
 ## Deployment plan
 
@@ -118,6 +134,9 @@ sudo systemctl enable --now icecast2
 ├── source_providers/        # local_dir.py, rss_feed.py, api_endpoint.py
 ├── builder.py                # shuffles, writes playlist.m3u
 ├── radio.liq                  # Liquidsoap script
+├── tests/                      # unit tests for the builder + local_dir
+├── deploy/                      # podcast-radio.service
+├── deploy.sh                     # git pull, deps, check, restart
 └── .env
 /var/lib/podcast_radio/
 └── playlist.m3u               # generated, not checked into git
@@ -205,6 +224,29 @@ macOS) against a small local test directory before touching the server, and
 confirm the stream plays in VLC/browser and that exhaustion correctly
 triggers a rescan+reshuffle picking up a file dropped in mid-stream.
 
+The playlist builder has unit tests that need no audio, no network and no
+third-party packages:
+
+```bash
+python -m unittest discover tests
+```
+
+The Liquidsoap script is checked separately (this is also the first step of
+`deploy.sh`, so a broken script fails the deploy before the service
+restarts):
+
+```bash
+liquidsoap --check radio.liq
+```
+
+To watch a rotation rebuild without waiting for a full playthrough, build
+the playlist by hand:
+
+```bash
+RADIO_SOURCE_TYPE=local_dir RADIO_SOURCE_LOCATION=./testaudio \
+  python builder.py --playlist-path ./playlist.m3u --dry-run
+```
+
 ## Open questions / concerns
 
 - **Bandwidth cost**: a 24/7 audio stream is a very different traffic
@@ -216,9 +258,16 @@ triggers a rescan+reshuffle picking up a file dropped in mid-stream.
   since source episode files won't all share identical encoding — this
   is a single ongoing transcode regardless of listener count, so should be
   cheap, but worth confirming on the actual droplet spec.
-- **"Now playing" metadata**: ICY metadata (title shown in players) can be
-  set per-track from the filename or RSS/API title — worth deciding how
-  much effort that's worth for v1 vs. just shipping the raw stream.
+- **"Now playing" metadata**: *partly settled.* The builder writes extended
+  M3U (`#EXTINF` titles) rather than bare paths, so per-track titles cost
+  essentially nothing — the provider already carries a title alongside every
+  URI. For remote URIs (`rss_feed`, `api_endpoint`) that title is what
+  reaches players. For `local_dir` the title is the filename stem, but
+  Liquidsoap's decoder prefers the file's own ID3 tags where they exist, so
+  what listeners see depends on how well-tagged the episode files are —
+  worth spot-checking against the real Into the Moss files, and worth
+  deciding whether to force the playlist title to win (via `annotate:` URIs
+  instead of `#EXTINF`) if the tags turn out to be messy.
 - **Monitoring**: nothing currently alerts if Liquidsoap or Icecast dies;
   worth deciding whether that's a manual-check-in situation for now or
   needs a health check.

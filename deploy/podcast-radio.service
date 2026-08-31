@@ -1,0 +1,24 @@
+[Unit]
+Description=Podcast Radio Liquidsoap stream
+After=network.target icecast2.service
+Requires=icecast2.service
+
+[Service]
+Type=simple
+User=podcast_radio
+Group=podcast_radio
+WorkingDirectory=/var/www/podcast_radio
+EnvironmentFile=/var/www/podcast_radio/.env
+ExecStart=/usr/bin/liquidsoap /var/www/podcast_radio/radio.liq
+Restart=on-failure
+RestartSec=5
+
+# The service only ever needs to write the generated playlist.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/podcast_radio
+
+[Install]
+WantedBy=multi-user.target
