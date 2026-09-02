@@ -45,6 +45,11 @@ station_description = env("RADIO_STATION_DESCRIPTION", "")
 station_genre = env("RADIO_STATION_GENRE", "Podcast")
 station_url = env("RADIO_STATION_URL", "")
 
+# Local-only status endpoint. Nginx reverse-proxies it behind basic auth;
+# nothing should reach this port from outside the box.
+harbor_port = int_of_string(default=8080, env("RADIO_HARBOR_PORT", "8080"))
+settings.harbor.bind_addrs := ["127.0.0.1"]
+
 # ------------------------------------------------------- playlist rebuild
 
 def rebuild() =
@@ -54,9 +59,14 @@ def rebuild() =
   if result.stderr != "" then log(label="radio", "builder: #{result.stderr}") end
 end
 
-# Number of playable entries in the playlist: every non-blank line that
-# isn't an #EXTM3U/#EXTINF comment.
-def playlist_length() =
+# Every playable entry in the playlist, in play order: each non-blank line
+# that isn't an #EXTM3U/#EXTINF comment, reduced to its filename stem.
+#
+# Stems, never full paths — this listing is served publicly by the status
+# endpoint below, and the absolute path of the source directory is nobody
+# else's business. The stems are the same names already public under
+# intothemoss.com/media/episodes/.
+def rotation_entries() =
   if file.exists(playlist_file) then
     lines = string.split(separator="\n", file.contents(playlist_file))
     entries =
@@ -68,24 +78,36 @@ def playlist_length() =
           end,
         lines
       )
-    list.length(entries)
+    list.mapi(
+      fun (i, line) ->
+        {
+          position = i + 1,
+          file = path.remove_extension(path.basename(string.trim(line)))
+        },
+      entries
+    )
   else
     log(label="radio", "Playlist #{playlist_file} does not exist yet")
-    0
+    []
   end
 end
 
 # Build once before the playlist source first reads the file.
 rebuild()
 
-tracks_in_rotation = ref(playlist_length())
+# Cached so the public status endpoint never re-reads the playlist from disk
+# per request; refreshed only when the rotation itself is rebuilt.
+rotation_listing = ref(rotation_entries())
+tracks_in_rotation = ref(list.length(!rotation_listing))
 tracks_played = ref(0)
+current_title = ref("")
+current_file = ref("")
 
 log(label="radio", "Starting with #{!tracks_in_rotation} track(s) in rotation")
 
 # ---------------------------------------------------------------- sources
 
-rotation =
+rotation_pl =
   playlist(
     id="rotation",
     mode="normal",       # builder.py already shuffled; don't reshuffle on top
@@ -95,16 +117,35 @@ rotation =
     playlist_file
   )
 
+# A file with no title tag must never inherit the previous track's metadata.
+# Icecast keeps displaying whatever it was last sent, so an absent title
+# shows the *wrong* episode name rather than no name at all — episodes
+# 196-237 shipped untagged and did exactly that until 2026-09-02. The tags
+# are backfilled now, but one untagged upload would bring it straight back,
+# so synthesise a title from the filename whenever the file lacks one.
+def ensure_title(m) =
+  if string.trim(m["title"]) == "" then
+    [("title", path.remove_extension(path.basename(m["filename"])))]
+  else
+    []
+  end
+end
+
+rotation = map_metadata(ensure_title, rotation_pl)
+
 def refresh_rotation() =
   rebuild()
-  rotation.reload()
-  tracks_in_rotation := playlist_length()
+  rotation_pl.reload()
+  rotation_listing := rotation_entries()
+  tracks_in_rotation := list.length(!rotation_listing)
   tracks_played := 0
   log(label="radio", "Reloaded rotation: #{!tracks_in_rotation} track(s)")
 end
 
-def on_new_track(_) =
+def on_new_track(m) =
   tracks_played := !tracks_played + 1
+  current_title := m["title"]
+  current_file := path.remove_extension(path.basename(m["filename"]))
   log(label="radio", "Playing track #{!tracks_played} of #{!tracks_in_rotation}")
   if !tracks_played >= !tracks_in_rotation then
     log(label="radio", "Rotation exhausted")
@@ -138,6 +179,41 @@ fallback_source =
 
 stream = fallback(track_sensitive=false, [rotation, fallback_source])
 stream = mksafe(stream)
+
+# ------------------------------------------------------------ http status
+
+# Liquidsoap is the only thing that knows the playback position: Icecast does
+# not track it and the playlist file does not record it. Everything here is
+# served from memory — the listing is cached at rebuild time, so a public
+# request never touches the disk.
+def status_json() =
+  json.stringify(
+    {
+      station = station_name,
+      playing =
+        {
+          position = !tracks_played,
+          of = !tracks_in_rotation,
+          title = !current_title,
+          file = !current_file
+        },
+      rotation = !rotation_listing
+    }
+  )
+end
+
+harbor.http.register(
+  port=harbor_port,
+  method="GET",
+  "/rotation.json",
+  fun (_, response) ->
+    begin
+      response.content_type("application/json")
+      response.data(status_json())
+    end
+)
+
+log(label="radio", "Status endpoint on 127.0.0.1:#{harbor_port}/rotation.json")
 
 # ----------------------------------------------------------------- output
 

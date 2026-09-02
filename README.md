@@ -9,6 +9,11 @@ files) each time it plays through the full rotation.
 The first deployment streams the "Into the Moss" back catalogue from the
 `podcast_cms` server, but nothing in the design is specific to that project.
 
+**Status: live.** Deployed 2026-09-01 as `Radio Moss`, streaming 235
+episodes at <https://radio.intothemoss.com/stream>, with a player page at
+<https://intothemoss.com/radio>. Sections below are a record of what runs,
+not a plan.
+
 ## How it works
 
 Four pieces, each replaceable on its own:
@@ -21,7 +26,7 @@ Four pieces, each replaceable on its own:
    of `(playable URI, display title)` pairs. Three implementations, selected
    by config:
    - `local_dir` — scans a directory on disk for audio files (this is how
-     the Into the Moss deployment will run: it scans
+     the Into the Moss deployment runs: it scans
      `/var/www/intothemoss_cms/media/episodes/` directly, since that's
      where episode audio actually lives today — see [Note on Spaces](#note-on-spaces) below).
    - `rss_feed` — fetches and parses a podcast RSS/XML feed URL, using each
@@ -81,6 +86,9 @@ RADIO_BUILDER_CMD=/var/www/podcast_radio/venv/bin/python /var/www/podcast_radio/
 # Optional audio file looped if the rotation is ever empty (silence if unset)
 RADIO_FALLBACK_FILE=
 
+# Status endpoint (loopback only; Nginx proxies it behind basic auth)
+RADIO_HARBOR_PORT=8080
+
 # Stream metadata (shown in players and Icecast's directory)
 RADIO_STATION_NAME=Podcast Radio
 RADIO_STATION_DESCRIPTION=
@@ -91,7 +99,7 @@ RADIO_STATION_URL=
 `.env.example` ships the same list with comments; copy it to `.env` to
 start. Everything has a working default except `ICECAST_SOURCE_PASSWORD`.
 
-## Deployment plan
+## Deployment
 
 Target: the same VM/droplet that already runs `podcast_cms` (Gunicorn +
 Nginx), since the source audio lives there and the box has spare capacity
@@ -152,66 +160,115 @@ sudo systemctl enable --now icecast2
 length, calls `builder.py` and reloads the playlist once exhausted, and
 outputs to Icecast. Run it as its own systemd unit:
 
-```ini
-# /etc/systemd/system/podcast-radio.service
-[Unit]
-Description=Podcast Radio Liquidsoap stream
-After=network.target icecast2.service
-Requires=icecast2.service
+The unit as deployed is `deploy/podcast-radio.service` — copy it to
+`/etc/systemd/system/` rather than retyping it here, so this file cannot
+drift from what actually runs. It adds `NoNewPrivileges`, `PrivateTmp` and
+`ProtectSystem=strict` on top of the obvious `EnvironmentFile` /
+`ExecStart` / `Restart=on-failure` shape.
 
-[Service]
-Type=simple
-EnvironmentFile=/var/www/podcast_radio/.env
-ExecStart=/usr/bin/liquidsoap /var/www/podcast_radio/radio.liq
-Restart=on-failure
-RestartSec=5
-User=podcast_radio
-
-[Install]
-WantedBy=multi-user.target
-```
+Note that `Restart=on-failure` does **not** cover a clean exit: if
+Liquidsoap ever exits 0 the stream stays down and nothing restarts it. See
+"Open questions" on monitoring.
 
 A dedicated `podcast_radio` system user (not `www-data`, not root) keeps
 this isolated from the CMS process, with read access to the episode
 directory and write access to `/var/lib/podcast_radio/`.
 
-The exact Liquidsoap script (shuffle-exhaustion detection, safety
-fallback source so Icecast doesn't drop if the playlist is momentarily
-empty, ICY metadata per track) will be written and tested locally before
-this goes on the server — this plan covers the deployment shape, not the
-finished script.
+`radio.liq` ships all of this: shuffle-exhaustion detection, a safety
+fallback source (silence, or `RADIO_FALLBACK_FILE`) so Icecast never sees
+the source client drop, per-track ICY metadata, and the status endpoint
+below. It is validated with `liquidsoap --check` as the first step of
+`deploy.sh`, so a broken script fails the deploy before the service
+restarts.
 
 ### 5. Public access — Nginx + subdomain
 
-New DNS record: `radio.<domain>` → same droplet IP. Nginx vhost proxies to
-Icecast, with buffering off so audio isn't held up waiting to fill a
-buffer:
+DNS record `radio.intothemoss.com` → the droplet IP, TLS via
+`certbot --nginx -d radio.intothemoss.com`.
+
+**The block does not live in its own file.** It sits inside
+`/etc/nginx/sites-available/intothemoss`, the CMS's vhost — the one place
+the "stay operationally independent" rule got bent, because both sites share
+one certbot-managed config. Editing the radio edge means editing the CMS's
+file. Reproduced here so it is recoverable:
 
 ```nginx
 server {
     listen 443 ssl;
-    server_name radio.example.com;
+    server_name radio.intothemoss.com;
 
+    # Icecast already sends "Access-Control-Allow-Origin: *" on both of these,
+    # which is what lets the player page at intothemoss.com/radio read the
+    # stream through the Web Audio API to draw the waveform. Do not add one
+    # here as well: two of the header makes browsers fail the CORS check.
     location /stream {
         proxy_pass http://127.0.0.1:8000/stream;
         proxy_buffering off;
         proxy_set_header Host $host;
     }
 
+    location = /status-json.xsl {
+        proxy_pass http://127.0.0.1:8000/status-json.xsl;
+        proxy_set_header Host $host;
+    }
+
+    # Liquidsoap's own view of the rotation and where it has got to. Public:
+    # it carries filename stems already public under /media/episodes/, and no
+    # paths, ports or versions. Icecast does not know the position — only
+    # Liquidsoap tracks it.
+    location = /rotation.json {
+        proxy_pass http://127.0.0.1:8080/rotation.json;
+        proxy_set_header Host $host;
+        proxy_hide_header Server;
+    }
+
+    # Nothing else lives on this subdomain; send visitors to the player.
+    location = / {
+        return 301 https://intothemoss.com/radio;
+    }
+
     # TLS via certbot, same as the main site
+    ssl_certificate     /etc/letsencrypt/live/radio.intothemoss.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/radio.intothemoss.com/privkey.pem;
 }
 ```
 
-```bash
-sudo certbot --nginx -d radio.example.com
+### 6. Status endpoint
+
+`radio.liq` registers a Liquidsoap harbor handler on `127.0.0.1:8080`
+(`RADIO_HARBOR_PORT`, loopback only) serving `GET /rotation.json`:
+
+```json
+{
+  "station": "Radio Moss",
+  "playing": {"position": 74, "of": 235, "title": "Nightingale",
+              "file": "149_kKOm22H"},
+  "rotation": [{"position": 1, "file": "088_8XrBiYn"}, ...]
+}
 ```
 
-### 6. Firewall
+Liquidsoap is the only thing that knows the playback position — Icecast does
+not track it, and the playlist file does not record it. Before this endpoint
+existed the position was only ever written to the log.
+
+**It is public, and stays safe by carrying nothing privileged.** Entries are
+filename stems, never paths: the same names already served publicly under
+`intothemoss.com/media/episodes/`. No absolute path, port, version or
+directory layout appears in the payload, and Nginx hides the upstream
+`Server` header. Anything added here later must clear the same bar — a full
+path in `playing.file` is exactly the sort of thing that would quietly
+undo it.
+
+The listing is cached in memory and refreshed only when the rotation is
+rebuilt, so public requests never hit the disk. `GET` only; a `HEAD` gets
+404 from harbor.
+
+### 7. Firewall
 
 No new inbound ports needed — Icecast stays bound to localhost and is only
 reached through Nginx (80/443, already open). Don't open 8000 externally.
 
-### 7. Deploy/update script
+### 8. Deploy/update script
 
 Mirror `podcast_cms/deploy.sh`'s shape: `git pull`, reinstall Python deps
 if changed, `systemctl restart podcast-radio`, verify `is-active`. Icecast
@@ -258,19 +315,22 @@ RADIO_SOURCE_TYPE=local_dir RADIO_SOURCE_LOCATION=./testaudio \
   since source episode files won't all share identical encoding — this
   is a single ongoing transcode regardless of listener count, so should be
   cheap, but worth confirming on the actual droplet spec.
-- **"Now playing" metadata**: *partly settled.* The builder writes extended
-  M3U (`#EXTINF` titles) rather than bare paths, so per-track titles cost
-  essentially nothing — the provider already carries a title alongside every
-  URI. For remote URIs (`rss_feed`, `api_endpoint`) that title is what
-  reaches players. For `local_dir` the title is the filename stem, but
-  Liquidsoap's decoder prefers the file's own ID3 tags where they exist, so
-  what listeners see depends on how well-tagged the episode files are —
-  worth spot-checking against the real Into the Moss files, and worth
-  deciding whether to force the playlist title to win (via `annotate:` URIs
-  instead of `#EXTINF`) if the tags turn out to be messy.
-- **Monitoring**: nothing currently alerts if Liquidsoap or Icecast dies;
-  worth deciding whether that's a manual-check-in situation for now or
-  needs a health check.
+- **"Now playing" metadata**: *settled — and the spot-check found a bug.*
+  Liquidsoap's decoder prefers the file's own ID3 tags over the `#EXTINF`
+  title, and 42 of the 235 Into the Moss episodes (196-237) had no tags at
+  all. A file with no title produces no metadata update, and **Icecast keeps
+  displaying whatever it was last sent** — so those tracks showed the
+  *previous* episode's name. Wrong information, not missing information.
+
+  Fixed on 2026-09-02 in three places: the 42 files were backfilled from the
+  CMS database; `podcast_cms` now writes ID3 tags at publish time so new
+  episodes arrive tagged; and `radio.liq` gained an `ensure_title`
+  `map_metadata` wrapper that synthesises a title from the filename whenever
+  a file lacks one, so no future untagged upload can bring the bug back.
+  That last one is the load-bearing fix — keep it.
+- **Monitoring**: still open. Nothing alerts if Liquidsoap or Icecast dies,
+  and `Restart=on-failure` won't catch a clean exit. `/rotation.json` is a
+  reasonable thing to poll if this gets a health check.
 - **Content**: since this only ever streams your own podcast catalogue,
   there's no third-party licensing concern — flagging only in case that
   assumption changes later (e.g. adding music beds/ads).

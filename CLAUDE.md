@@ -1,126 +1,152 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code when implementing this repository.
+This file provides guidance to Claude Code when working with this repository.
 
 ## Status
 
-This repo currently has no code — `README.md` documents the target
-architecture and the deployment plan for the VM. This file is the
-implementation contract: read `README.md` first for the *why*, then use
-this for the concrete *what to build*.
+**Built and deployed.** Streaming live since 2026-09-01 as `Radio Moss`, the
+Into the Moss back catalogue on a shuffled 24/7 rotation. `README.md` holds
+the *why* and the full deployment record; this file is the working contract
+and the accumulated operational knowledge.
 
 ## What this project is
 
 An Icecast radio station that streams a shuffled, auto-refreshing rotation
 of audio files, sourced from one of three pluggable providers (local
-directory, RSS feed, or JSON API). First deployment target: the "Into the
-Moss" podcast's episode directory, on the same VM as its `podcast_cms`
-Django/Wagtail site — but the source-provider abstraction must stay generic,
-not hardcoded to that project.
+directory, RSS feed, or JSON API). It runs on the same VM as the "Into the
+Moss" `podcast_cms` Django/Wagtail site and reads that site's episode
+directory — but **the source-provider abstraction must stay generic**. Adding
+a fourth source type should mean one new file plus one `elif`, nothing else.
+Nothing in `builder.py` or `radio.liq` may assume the Into the Moss layout.
 
-## Target repo layout
+## Repo layout
 
 ```
 source_providers/
   __init__.py       # get_provider(source_type) -> callable
-  local_dir.py
-  rss_feed.py
-  api_endpoint.py
-builder.py           # shuffles provider output, writes the playlist file
-radio.liq             # Liquidsoap script: plays playlist, detects
-                       # exhaustion, re-runs builder.py, reloads, streams
-                       # to Icecast
-requirements.txt
-.env.example
+  local_dir.py      # RADIO_SOURCE_LOCATION is a directory; scans for .mp3
+  rss_feed.py       # ...is a feed URL; feedparser, <enclosure url> + <title>
+  api_endpoint.py   # ...is a JSON endpoint; list of {url, title} objects
+builder.py          # shuffles provider output, writes the playlist file
+radio.liq           # Liquidsoap: plays playlist, detects exhaustion, re-runs
+                    # builder.py, reloads, streams to Icecast, serves status
+deploy/             # podcast-radio.service
+deploy.sh           # git pull, deps, --check, restart
+tests/              # builder + local_dir unit tests (no audio/network/deps)
 ```
 
 ## Source Provider contract
 
-Every provider module exposes one function:
+Every provider module exposes `get_episodes() -> list[Episode]`, where
+`Episode` is `(uri: str, title: str)`. `uri` is anything Liquidsoap can play
+directly — a filesystem path (`local_dir`) or an HTTP(S) URL (`rss_feed`,
+`api_endpoint`). `source_providers/__init__.py` selects the implementation
+from `RADIO_SOURCE_TYPE` at import time.
 
-```python
-def get_episodes() -> list[Episode]
-```
+## Playlist Builder
 
-where `Episode` is a small `(uri: str, title: str)` structure. `uri` is
-anything Liquidsoap can play directly — a local filesystem path (`local_dir`)
-or an HTTP(S) URL (`rss_feed` enclosure URL, `api_endpoint` URL field).
-`source_providers/__init__.py` selects the implementation from
-`RADIO_SOURCE_TYPE` at import time — adding a fourth source type later
-should mean adding one file plus one `elif`, nothing else.
+Runs at Liquidsoap startup and again whenever the rotation is exhausted.
+Calls the provider, shuffles, writes the playlist via temp file + atomic
+rename so Liquidsoap never reads a half-written file. Missing or unreadable
+files are skipped with a log line, never a crash.
 
-Provider-specific config:
-- `local_dir` — `RADIO_SOURCE_LOCATION` is a directory path; scan for audio
-  files by extension (`.mp3` at minimum), no recursion assumed unless that
-  becomes necessary.
-- `rss_feed` — `RADIO_SOURCE_LOCATION` is the feed URL; use `feedparser`,
-  pull `<enclosure url>` and `<title>` per item.
-- `api_endpoint` — `RADIO_SOURCE_LOCATION` is the endpoint URL; expect a
-  JSON list of objects, each with a `url` and a `title` key (document the
-  exact shape in that module's docstring once decided — don't guess a
-  contract on the "server" side of `podcast_cms` until this is nailed down).
+## Status endpoint
 
-## Playlist Builder (`builder.py`)
+`radio.liq` registers a Liquidsoap harbor handler on `127.0.0.1:8080`
+(`RADIO_HARBOR_PORT`) serving `GET /rotation.json`: station name, the
+current `{position, of, title, file}`, and the full ordered rotation. Nginx
+proxies it publicly at `radio.intothemoss.com/rotation.json`.
 
-Runs as: (a) once at Liquidsoap startup, (b) again every time Liquidsoap
-reports the playlist fully played through. Each run: call the configured
-provider, shuffle, write the result to the path Liquidsoap watches (e.g.
-`/var/lib/podcast_radio/playlist.m3u`, path from env/config, not
-hardcoded). Write via a temp file + atomic rename so Liquidsoap never reads
-a half-written playlist. Missing/unreadable files from the provider should
-be skipped with a log line, not crash the build.
+**It is public, so it must never carry anything privileged.** Entries are
+filename stems, never paths — the same names already public under
+`intothemoss.com/media/episodes/`. `rotation_entries()` does that reduction,
+and `on_new_track` reduces `m["filename"]` the same way before storing it.
+Putting a raw path back into `playing.file` would leak the source directory
+layout to anyone who loads the URL.
 
-## Liquidsoap script (`radio.liq`)
+The listing is cached in `rotation_listing` and refreshed only in
+`refresh_rotation()`, so a public request never reads the playlist from
+disk.
 
-Responsibilities: read the playlist file, play sequentially (the file is
-already shuffled — don't let Liquidsoap re-shuffle on top of that), count
-tracks played against playlist length, and once exhausted: shell out to
-`builder.py`, then reload the now-fresh (possibly longer) playlist and
-reset the counter. Output to Icecast using `ICECAST_HOST` / `ICECAST_PORT`
-/ `ICECAST_SOURCE_PASSWORD` / `ICECAST_MOUNT` / `RADIO_BITRATE` from env.
-Include a safety fallback source (e.g. silence or a static loop) so
-Icecast's connection never drops if the playlist is transiently empty
-(e.g. first-ever run against an empty source).
-
-Write and test this against a local Icecast+Liquidsoap install
-(`brew install icecast liquidsoap` on macOS) before touching the VM — see
-README's "Local development" section.
+**Liquidsoap is the only thing that knows the playback position.** Icecast
+does not track it and the playlist file does not record it. Before this
+endpoint existed the position was only ever written to the log.
 
 ## Config
 
-Env-driven (`.env`, same pattern `podcast_cms` uses via `django-environ`).
-Ship `.env.example` with every key documented. Full list is in
-`README.md#configuration` — keep that the single source of truth, don't
-let this file's description of config drift from it.
+Env-driven, loaded by systemd as an `EnvironmentFile`. `README.md#configuration`
+is the single source of truth for the key list — keep this file from
+drifting out of step with it, and keep `.env.example` documenting every key.
 
-## Deployment specifics (see README for the full plan)
+## Deployment specifics
 
-- Existing path this reads from on the VM:
-  `/var/www/intothemoss_cms/media/episodes/`
-- New paths this owns: `/var/www/podcast_radio/` (code + venv),
+- Reads: `/var/www/intothemoss_cms/media/episodes/` (235 files)
+- Owns: `/var/www/podcast_radio/` (code + venv),
   `/var/lib/podcast_radio/` (generated playlist)
-- Runs as its own systemd unit (`podcast-radio.service`) under a dedicated
-  `podcast_radio` system user — not `www-data`, not root, not the
-  `podcast_cms` deploy user
-- Icecast binds `127.0.0.1` only; public access is via a new Nginx vhost
-  (`radio.<domain>`) reverse-proxying to it — no new firewall ports
-- Don't touch `podcast_cms`'s own services/config as part of this work;
-  the two projects share a VM but should stay operationally independent
-  (separate systemd units, separate deploy script, separate user)
+- Runs as the dedicated `podcast_radio` system user under
+  `podcast-radio.service` — not `www-data`, not root, not the `podcast_cms`
+  deploy user
+- Icecast binds `127.0.0.1:8000` only; public access is via Nginx
+- **Don't touch `podcast_cms`'s services or config.** The two projects share
+  a VM and stay operationally independent: separate units, separate deploy
+  script, separate user. The one existing exception is noted below.
 
-## Testing expectations before calling this done
+## Things that will waste your time
 
-- Local stream plays in VLC/browser against a small test directory of a
-  few short audio files
-- Dropping a new file into the source mid-stream gets picked up on the
-  next rebuild (i.e. after the current playlist is exhausted), without
-  restarting the service
-- A file removed from the source between builds doesn't crash playback
-- Restarting `podcast-radio.service` recovers cleanly (systemd `Restart=on-failure`)
+- **The Nginx radio block is not its own vhost.** It lives inside
+  `/etc/nginx/sites-available/intothemoss`, the CMS's file — the one place
+  the independence rule got bent. Editing the radio edge means editing the
+  CMS's config file. The exact block is reproduced in `README.md`.
+- **Restarting drops listeners for 10-20s** while Liquidsoap reconnects to
+  Icecast. Batch changes to `.env` and `radio.liq` into a single restart.
+- **`.env` is read by systemd, not a shell.** The unit does not run a login
+  shell and runs as `podcast_radio`, not root. Setting these variables in a
+  shell profile does nothing.
+- **Liquidsoap refuses to run as root** ("security exit, root euid & guid").
+  The service runs as `podcast_radio` so this only bites ad-hoc test scripts;
+  add `settings.init.allow_root := true` to a throwaway script, never to
+  `radio.liq`.
+- **`#{...}` interpolation cannot contain double quotes.** `"#{m["title"]}"`
+  is a syntax error. Bind it first: `t = m["title"]` then `"#{t}"`.
+- **The `!x` deprecation warnings from `--check` are pre-existing style.**
+  The whole script uses `!ref` rather than `ref()`. Match it; don't half
+  convert.
+- **`Restart=on-failure` does not cover a clean exit.** If Liquidsoap ever
+  exits 0 the stream stays down and nothing intervenes. Monitoring is still
+  an open decision.
+- **An empty title does not clear Icecast's — it freezes it.** See below.
 
-## Open decisions (see README "Open questions / concerns")
+## Never let a track's title go stale
 
-ICY "now playing" metadata, monitoring/alerting, and bandwidth sanity
-checks on the shared droplet are flagged but not decided — surface these
-rather than silently picking an answer if they affect implementation
-choices.
+Icecast keeps displaying whatever title it was last sent. A file with no
+title tag produces no metadata update, so it inherits the *previous* track's
+name — listeners see the wrong episode, which is worse than seeing none.
+
+Episodes 196-237 shipped with no ID3 tags at all and did exactly this for
+18% of the rotation. The tags were backfilled on 2026-09-02, and
+`podcast_cms` now writes them at publish time, but `radio.liq` no longer
+depends on that: `ensure_title` in the `map_metadata` wrapper synthesises a
+title from the filename whenever a file lacks one. **Keep that wrapper.** It
+is the only thing standing between one untagged upload and the bug coming
+back.
+
+Note the ordering constraint it introduces: `rotation_pl` is the raw
+`playlist()` source and owns `.reload()`; `rotation` is the wrapped source
+everything else consumes. Calling `reload()` on the wrapper will not work.
+
+## Testing expectations
+
+- `liquidsoap --check radio.liq` passes (warnings about `!x` are expected)
+- `python -m unittest discover tests` passes
+- Stream plays in VLC/browser against a small test directory
+- A file dropped into the source mid-stream is picked up on the next
+  rebuild, without restarting the service
+- A file removed between builds doesn't crash playback
+- `systemctl restart podcast-radio` recovers cleanly
+
+## Open decisions
+
+- **Monitoring/alerting** — still nothing watches either service. The
+  `/rotation.json` endpoint is a reasonable thing to poll.
+- **Bandwidth** on the shared droplet — Icecast fans one encoded stream out
+  to all listeners, but egress is egress, and the box has ~284Mi RAM free.
